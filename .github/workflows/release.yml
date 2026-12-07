@@ -72,9 +72,10 @@ jobs:
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+            gh release edit "$RELEASE_TAG" --prerelease=false
           else
             gh release create "$RELEASE_TAG" "$ARCHIVE" "$ARCHIVE.sha256" \
-              --verify-tag --generate-notes --prerelease \
+              --verify-tag --generate-notes \
               --title "Xbox360Wireless $RELEASE_TAG" \
               --notes "Experimental Intel build for macOS 26. The kext has an ad hoc signature."
           fi
