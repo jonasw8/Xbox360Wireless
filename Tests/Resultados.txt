@@ -1,0 +1,27 @@
+Xbox360Wireless 1.3.15 · 13 de dezembro de 2026 · macOS Intel
+
+Xcode Release x86_64. Assinatura ad hoc local da kext e do diagnóstico verificada.
+Avisos de APIs USB antigas e libkmod do SDK 26.2 para o alvo 26.0.
+Testes C++17 com Apple clang e com LLVM do Homebrew (ASan e UBSan).
+Descriptor incl. ID: IN 01=17 04=2, OUT 03=9, 18 HID fields PASS
+LX monotonic, full range and right side preserved PASS
+Synthetic cases PASS
+Delivery, refresh, no stale battery on reconnect PASS
+../bateria/va/outputs/xbox360-bateria-20261208-135743.pcap  input=136736 E2=361 announcement=8 other=1 LX active=136736 -> 0
+../bateria/va/outputs/xbox360-pilhas-20261208-142556.pcap  input=248 E2=0 announcement=1 other=0 LX active=248 -> 0
+../bateria/va/outputs/xbox360-pilhas-20261208-144613.pcap  input=1239 E2=4 announcement=0 other=0 LX active=1239 -> 0
+../bateria/va/outputs/xbox360-pilhas-20261208-144715.pcap  input=1684 E2=4 announcement=0 other=0 LX active=1684 -> 0
+../repouso/va/outputs/xbox360-repouso-20261209-005503.pcap  input=6344 E2=38 announcement=19 other=1 LX active=0 -> 0
+
+OpenEmuSystem local 2.4.1 · perfil Microsoft Xbox One · zona morta de 0,125
+Ensaio em memória com o calibrador do framework e OEHIDEvent.hasOffState.
+HID 28672 e 36863 neutros. HID 28671 e 36864 ativos.
+Varredura dos 65.536 valores de LX · curva monótona, mesmo lado direito e batentes.
+Intervalo bruto tratado como neutro pelo OpenEmu antes [−9063, −1700], agora [−15188, −1700].
+Em 146.251 amostras, LX ativo em 139.907 com a curva antiga e 0 com a nova.
+LY, RX e RY dentro da zona morta nas duas execuções. Comandos digitais independentes.
+As amostras reproduzidas não substituem o remapeamento real. O jogo da Feral ainda precisa reconhecer o perfil.
+
+NeutralSummary PASS · entradas com e sem ID, bordas, 11 botões, campos reservados, gatilhos, rejeição de 7 quadros inválidos.
+Feral profile PASS · XML de teste e cópia de Preferences Data, seleção e reversão preservando alterações posteriores.
+O aplicativo e as preferências reais foram preservados. Nenhuma kext foi carregada pelo teste.

@@ -9,62 +9,49 @@
 #include <IOKit/usb/IOUSBHostPipe.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/kmod.h>
+#include <libkern/c++/OSData.h>
 
 #include "ReceiverProtocol.h"
+#include "XboxWirelessReports.h"
 
 namespace {
 
 using ReceiverProtocol::OutputKind;
-constexpr uint8_t rumbleReportID = 2;
-constexpr uint8_t ledReportID = 3;
-constexpr uint64_t guideHoldNanoseconds = 5'000'000'000ULL;
-
-constexpr unsigned wakeRebuildMaxAttempts = 4;
-constexpr unsigned wakePresenceRetries = 10;
-
-void hexString(const uint8_t *bytes, size_t length, char *out, size_t capacity)
+constexpr OutputKind wakeCommands[] = {
+    OutputKind::WakeCommand1, OutputKind::WakeCommand2, OutputKind::WakeCommand3
+};
+constexpr unsigned wakeCommandCount = sizeof(wakeCommands) / sizeof(wakeCommands[0]);
+constexpr unsigned outputKindCount = static_cast<unsigned>(OutputKind::WakeCommand3) + 1;
+// One vote per interface on this physical receiver, scoped to the current wake.
+constexpr const char *wakeStallKeys[] = {"X360WakeUSBStall1", "X360WakeUSBStall2",
+                                         "X360WakeUSBStall3", "X360WakeUSBStall4"};
+constexpr const char *resetPendingKey = "X360WakeUSBResetPending";
+bool hasUSBFlag(IOUSBHostDevice *device, const char *key)
 {
-    static constexpr char digits[] = "0123456789abcdef";
-    size_t used = 0;
-    for (size_t i = 0; i < length && used + 2 < capacity; ++i) {
-        out[used++] = digits[bytes[i] >> 4];
-        out[used++] = digits[bytes[i] & 0x0f];
-    }
-    out[used] = '\0';
+    auto *value = device->copyProperty(key);
+    if (!value) return false;
+    value->release();
+    return true;
+}
+
+constexpr char driverBuild[] = "1.3.15";
+constexpr char hidProfile[] = "XboxOneWireless-02FD";
+constexpr uint64_t guideHoldNanoseconds = 5'000'000'000ULL;
+constexpr unsigned rumbleWatchdogMS = 1000;
+
+uint64_t uptimeMS()
+{
+    uint64_t ticks, ns;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns / 1'000'000ULL;
 }
 
 IOPMPowerState receiverPowerStates[] = {
     {1, 0, 0, 0},
     {1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
-};
-
-constexpr uint8_t reportDescriptor[] = {
-    0x05, 0x01,       // Generic Desktop
-    0x09, 0x05,       // Game Pad
-    0xa1, 0x01,       // Application
-    0x85, 0x01,       // Input report ID
-    0x05, 0x09,       // Buttons
-    0x19, 0x01, 0x29, 0x0f,
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x0f, 0x81, 0x02,
-    0x75, 0x01, 0x95, 0x01, 0x81, 0x03,
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x03, // Padding keeps axis offsets stable
-    0x05, 0x01,
-    0x09, 0x30, 0x09, 0x31, 0x09, 0x33, 0x09, 0x34, // X/Y/Rx/Ry
-    0x16, 0x00, 0x80, 0x26, 0xff, 0x7f,
-    0x75, 0x10, 0x95, 0x04, 0x81, 0x02,
-    0x09, 0x32, 0x09, 0x35, // Z/Rz analog triggers
-    0x15, 0x00, 0x26, 0xff, 0x00,
-    0x75, 0x08, 0x95, 0x02, 0x81, 0x02,
-    0x06, 0x00, 0xff, // Vendor-defined wireless commands
-    0x85, rumbleReportID, 0x09, 0x01, 0x09, 0x02,
-    0x15, 0x00, 0x26, 0xff, 0x00,
-    0x75, 0x08, 0x95, 0x02, 0x91, 0x02,
-    0x85, ledReportID, 0x09, 0x03,
-    0x15, 0x00, 0x25, 0x0f,
-    0x75, 0x08, 0x95, 0x01, 0x91, 0x02,
-    0xc0
 };
 
 }
@@ -75,6 +62,8 @@ class Xbox360WirelessGamepad final : public IOHIDDevice {
 public:
     void setSlotIdentity(uint32_t value, uint8_t slot, const OSString *receiverSerial, const OSDictionary *calibration);
     void publish(const ReceiverProtocol::InputReport &report);
+    void observeBattery(ReceiverProtocol::BatterySource source, uint8_t raw);
+    void serviceBattery();
 
 protected:
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
@@ -88,6 +77,10 @@ protected:
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override;
 
 private:
+    IOReturn sendInput(const uint8_t *data, size_t length);
+    XboxWirelessReports::BatteryDelivery batteryDelivery{};
+    unsigned batteryAttempts = 0;
+    IOReturn lastInputResult = kIOReturnNotReady;
     uint32_t location = 0;
     char slotSerial[80]{};
     bool calibrateLeftX = false;
@@ -100,10 +93,10 @@ class Xbox360WirelessReceiver final : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
     void free() override;
     IOReturn setPowerState(unsigned long state, IOService *device) override;
-    IOReturn queueHIDOutput(const Xbox360WirelessGamepad *sender, OutputKind kind,
-                            uint8_t first, uint8_t second);
+    IOReturn queueRumble(const Xbox360WirelessGamepad *sender, uint8_t strong, uint8_t weak);
 
 private:
     static void tick(OSObject *owner, IOTimerEventSource *timer);
@@ -111,9 +104,16 @@ private:
     static void outputComplete(void *owner, void *, IOReturn status, uint32_t);
     void serviceTransfers();
     void discoverPipes();
+    bool waitingForUSBRecovery();
+    static void resetAfterWake(void *owner, void *call);
+    IOUSBHostDevice *usbDevice = nullptr;
+    uint64_t stallVoteDeadline = 0;
+    bool firstInputSeen = false;
+    bool resetAttempted = false;
     void shutdown();
     void setControllerPresent(bool present);
     IOReturn submitInput();
+    bool retryInputAfterError(IOReturn status);
     void serviceOutput();
     void sendOutputPacket(const uint8_t (&packet)[12]);
     void trackGuide(bool pressed);
@@ -121,8 +121,6 @@ private:
     void suspendTransfers();
     void resumeTransfers();
     bool rebuildPipesAfterWake();
-    void queueWakeReset();
-    static void resetUSBDevice(OSObject *owner, IOTimerEventSource *timer);
 
     IOUSBHostInterface *interface = nullptr;
     IOUSBHostPipe *inputPipe = nullptr;
@@ -136,8 +134,15 @@ private:
     uint32_t slotLocation = 0;
     uint8_t slotIndex = 0;
     uint8_t outputEndpoint = 0;
-    unsigned outputCompletions[6]{};
+    unsigned outputCompletions[outputKindCount]{};
     uint64_t nextBatteryPoll = 0;
+    bool batteryPollingEnabled = true;
+    unsigned batteryAnnouncements = 0;
+    unsigned batteryStatuses = 0;
+    unsigned batteryRejected = 0;
+    bool newBatteryCapture = true;
+    bool capturedBatteryAnnouncement = false;
+    unsigned batteryCandidateSamples = 0;
     int lastRawBattery = -1;
     ReceiverProtocol::BatterySource batterySource = ReceiverProtocol::BatterySource::None;
     bool opened = false;
@@ -147,7 +152,7 @@ private:
     bool inputReady = false;
     bool powerManagementStarted = false;
     bool suspended = false;
-    bool powerOffOnSleep = false;
+    bool powerOffOnSleep = true;
     bool presencePending = true;
     bool powerOffPending = false;
     bool ledPending = false;
@@ -158,36 +163,82 @@ private:
     uint8_t ledMode = 0;
     uint8_t strongMotor = 0;
     uint8_t weakMotor = 0;
+    uint64_t rumbleDeadline = 0;
     OutputKind outputInFlight = OutputKind::None;
+    bool wakeLEDInFlight = false;
     unsigned connectionGeneration = 0;
     unsigned outputGeneration = 0;
     uint64_t outputDeadline = 0;
     unsigned outputRecoveries = 0;
     unsigned resumeCount = 0;
     bool rebuildOnWake = false;
-    bool wakeUSBReset = true;
-    unsigned wakeRebuildAttempts = 0;
-    unsigned presenceRetriesLeft = 0;
-    uint64_t nextPresenceRetry = 0;
-    unsigned batteryPackets = 0;
-    bool wakeResetRequested = false;
-    IOWorkLoop *wakeResetLoop = nullptr;
-    IOUSBHostDevice *wakeResetDevice = nullptr;
+    bool wakeInputNeedsArming = false;
+    bool wakeLEDPending = false;
+    unsigned nextWakeCommand = wakeCommandCount;
+    bool controllerPresentBeforeSleep = false;
+    unsigned wakePipeAttempts = 0;
+    unsigned consecutiveInputErrors = 0;
+    bool wakeAwaitingController = false;
+    unsigned wakePresenceAttempts = 0;
+    uint64_t nextWakePresence = 0;
     IOReturn outputStatus = kIOReturnSuccess;
     uint32_t outputLength = 0;
     bool outputCompleted = false;
     unsigned outputRetryTicks = 0;
-    bool outputFailureLogged[6]{};
+    bool outputFailureLogged[outputKindCount]{};
     IOReturn inputStatus = kIOReturnSuccess;
     uint32_t inputLength = 0;
 };
+
+class Xbox360WirelessUSBConfigurator final : public IOService {
+    OSDeclareDefaultStructors(Xbox360WirelessUSBConfigurator)
+
+public:
+    bool start(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(Xbox360WirelessUSBConfigurator, IOService)
+
+bool Xbox360WirelessUSBConfigurator::start(IOService *provider)
+{
+    auto *device = OSDynamicCast(IOUSBHostDevice, provider);
+    if (!device || device->isInactive() || !IOService::start(provider)) return false;
+
+    // Leave an already configured receiver and its active interfaces alone.
+    if (device->getConfigurationDescriptor() || device->getProperty("X360USBConfigurationResult")) {
+        return false;
+    }
+
+    constexpr uint8_t configuration = 1;
+    const auto *descriptor = device->getConfigurationDescriptorWithValue(configuration);
+    IOReturn result = kIOReturnNotFound;
+    if (descriptor && !device->isInactive() && !device->getConfigurationDescriptor()) {
+        if (device->open(this)) {
+            if (device->getConfigurationDescriptor() || device->isInactive()) {
+                device->close(this);
+                return false;
+            }
+            result = device->setConfiguration(configuration, true);
+            device->close(this);
+        } else {
+            result = kIOReturnExclusiveAccess;
+        }
+    } else if (device->getConfigurationDescriptor()) {
+        return false;
+    }
+    device->setProperty("X360USBConfigurationResult", static_cast<uint32_t>(result), 32);
+    IOLog("Xbox360Wireless: USB configuration %u result=0x%08x\n",
+          static_cast<unsigned>(configuration), static_cast<unsigned>(result));
+    return result == kIOReturnSuccess;
+}
 
 OSDefineMetaClassAndStructors(Xbox360WirelessReceiver, IOService)
 OSDefineMetaClassAndStructors(Xbox360WirelessGamepad, IOHIDDevice)
 
 IOReturn Xbox360WirelessGamepad::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 {
-    auto buffer = IOBufferMemoryDescriptor::withBytes(reportDescriptor, sizeof(reportDescriptor), kIODirectionNone);
+    auto buffer = IOBufferMemoryDescriptor::withBytes(XboxWirelessReports::descriptor,
+                                                       sizeof(XboxWirelessReports::descriptor), kIODirectionNone);
     if (!buffer) {
         return kIOReturnNoMemory;
     }
@@ -197,7 +248,10 @@ IOReturn Xbox360WirelessGamepad::newReportDescriptor(IOMemoryDescriptor **descri
 
 OSString *Xbox360WirelessGamepad::newTransportString() const
 {
-    return OSString::withCString("USB");
+    // The HID child emulates the Xbox One S Bluetooth report protocol.
+    // SDL selects a USB/GIP parser for the ambiguous "Wireless" string.
+    // This does not change the USB receiver or its proprietary radio link.
+    return OSString::withCString("Bluetooth");
 }
 
 OSString *Xbox360WirelessGamepad::newManufacturerString() const
@@ -217,8 +271,7 @@ OSNumber *Xbox360WirelessGamepad::newVendorIDNumber() const
 
 OSNumber *Xbox360WirelessGamepad::newProductIDNumber() const
 {
-    // Use the Xbox 360 HID identity seen in Apple's naming path on the child only.
-    return OSNumber::withNumber(0x028e, 32);
+    return OSNumber::withNumber(0x02fd, 32);
 }
 
 OSNumber *Xbox360WirelessGamepad::newLocationIDNumber() const
@@ -239,6 +292,9 @@ void Xbox360WirelessGamepad::setSlotIdentity(uint32_t value, uint8_t slot,
                  value, static_cast<unsigned>(slot));
     }
     setProperty("PhysicalDeviceUniqueID", slotSerial);
+    setProperty("X360DriverBuild", driverBuild);
+    setProperty("X360HIDProfile", hidProfile);
+    setProperty("X360Slot", slot + 1, 8);
     const auto *entry = calibration ? OSDynamicCast(OSArray, calibration->getObject(slotSerial)) : nullptr;
     if (!entry || entry->getCount() != 4) return;
     for (unsigned i = 0; i < 4; ++i) {
@@ -267,77 +323,87 @@ void Xbox360WirelessGamepad::publish(const ReceiverProtocol::InputReport &report
         adjusted.sticks[0] = static_cast<uint8_t>(x);
         adjusted.sticks[1] = static_cast<uint8_t>(x >> 8);
     }
-    auto buffer = IOBufferMemoryDescriptor::withBytes(&adjusted, sizeof(adjusted), kIODirectionNone);
-    if (buffer) {
-        handleReport(buffer, kIOHIDReportTypeInput);
-        buffer->release();
+    const auto out = XboxWirelessReports::encode(adjusted);
+    const auto result = sendInput(out.main, sizeof(out.main));
+    if (lastInputResult != result) {
+        lastInputResult = result;
+        setProperty("X360InputHIDResult", static_cast<uint32_t>(result), 32);
     }
 }
 
-IOReturn Xbox360WirelessGamepad::setReport(IOMemoryDescriptor *report,
-                                                    IOHIDReportType type, IOOptionBits options)
+IOReturn Xbox360WirelessGamepad::sendInput(const uint8_t *data, size_t length)
 {
-    if (report) {
-        uint8_t sample[16]{};
-        const auto length = report->getLength();
-        const auto count = report->readBytes(0, sample, length < sizeof(sample) ? length : sizeof(sample));
-        char trace[140];
-        int used = snprintf(trace, sizeof(trace), "type=%u options=0x%08x length=%llu data=",
-                            static_cast<unsigned>(type), static_cast<unsigned>(options),
-                            static_cast<unsigned long long>(length));
-        for (size_t i = 0; i < count && used >= 0 && static_cast<size_t>(used) < sizeof(trace) - 3; ++i) {
-            used += snprintf(trace + used, sizeof(trace) - static_cast<size_t>(used), "%02x", sample[i]);
-        }
-        setProperty("X360LastSetReport", trace);
-    }
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(data, length, kIODirectionNone);
+    if (!buffer) return kIOReturnNoMemory;
+    const auto result = handleReport(buffer, kIOHIDReportTypeInput);
+    buffer->release();
+    return result;
+}
+
+void Xbox360WirelessGamepad::observeBattery(ReceiverProtocol::BatterySource source, uint8_t raw)
+{
+    batteryDelivery.observe(source, raw, uptimeMS());
+}
+
+void Xbox360WirelessGamepad::serviceBattery()
+{
+    if (!batteryDelivery.remaining) return;
+    uint8_t report[2];
+    if (!batteryDelivery.takeDue(uptimeMS(), report)) return;
+    const auto result = sendInput(report, sizeof(report));
+    setProperty("X360BatteryHIDResult", static_cast<uint32_t>(result), 32);
+    setProperty("X360BatteryHIDCount", ++batteryAttempts, 32);
+    setProperty("X360BatteryHIDReport", report, sizeof(report));
+}
+
+IOReturn Xbox360WirelessGamepad::setReport(IOMemoryDescriptor *report,
+                                            IOHIDReportType type, IOOptionBits options)
+{
     if (type != kIOHIDReportTypeOutput || !report) return kIOReturnUnsupported;
     auto *receiver = OSDynamicCast(Xbox360WirelessReceiver, getProvider());
     if (!receiver) return kIOReturnOffline;
 
-    uint8_t bytes[8]{};
+    uint8_t bytes[9]{};
     const auto length = report->getLength();
-    if (length < 1 || length > sizeof(bytes) || report->readBytes(0, bytes, length) != length) {
+    const size_t sample = length > sizeof(bytes) ? sizeof(bytes) : static_cast<size_t>(length);
+    if (!sample || report->readBytes(0, bytes, sample) != sample) return kIOReturnBadArgument;
+
+    char trace[112];
+    int used = snprintf(trace, sizeof(trace), "type=%u options=0x%08x length=%llu data=",
+                        static_cast<unsigned>(type), static_cast<unsigned>(options),
+                        static_cast<unsigned long long>(length));
+    for (size_t i = 0; i < sample && used >= 0 && static_cast<size_t>(used) < sizeof(trace) - 3; ++i) {
+        used += snprintf(trace + used, sizeof(trace) - used, "%02x", bytes[i]);
+    }
+    setProperty("X360LastSetReport", trace);
+
+    uint8_t strong, weak;
+    if (length > sizeof(bytes) ||
+        !XboxWirelessReports::rumble(bytes, sample, strong, weak, static_cast<uint8_t>(options))) {
         return kIOReturnBadArgument;
     }
-    const auto reportID = static_cast<uint8_t>(options);
-    uint8_t strong;
-    uint8_t weak;
-    if (reportID == 0 && ReceiverProtocol::decodeWiredRumble(bytes, length, strong, weak)) {
-        if (strong || weak) {
-            char trace[64];
-            snprintf(trace, sizeof(trace), "strong=%u weak=%u",
-                     static_cast<unsigned>(strong), static_cast<unsigned>(weak));
-            setProperty("X360LastNativeRumble", trace);
-        }
-        return receiver->queueHIDOutput(this, OutputKind::Rumble, strong, weak);
+    const auto result = receiver->queueRumble(this, strong, weak);
+    if (result == kIOReturnSuccess && (strong || weak)) {
+        snprintf(trace, sizeof(trace), "strong=%u weak=%u",
+                 static_cast<unsigned>(strong), static_cast<unsigned>(weak));
+        setProperty("X360LastNativeRumble", trace);
     }
-    if (length == 3 && bytes[0] == rumbleReportID) {
-        return receiver->queueHIDOutput(this, OutputKind::Rumble, bytes[1], bytes[2]);
-    }
-    if (reportID == rumbleReportID && length == 2) {
-        return receiver->queueHIDOutput(this, OutputKind::Rumble, bytes[0], bytes[1]);
-    }
-    if (length == 2 && bytes[0] == ledReportID && bytes[1] <= 15) {
-        return receiver->queueHIDOutput(this, OutputKind::LED, bytes[1], 0);
-    }
-    if (reportID == ledReportID && length == 1 && bytes[0] <= 15) {
-        return receiver->queueHIDOutput(this, OutputKind::LED, bytes[0], 0);
-    }
-    return kIOReturnBadArgument;
+    return result;
 }
 
-IOReturn Xbox360WirelessReceiver::queueHIDOutput(const Xbox360WirelessGamepad *sender,
-                                                         OutputKind kind, uint8_t first, uint8_t second)
+IOReturn Xbox360WirelessReceiver::queueRumble(const Xbox360WirelessGamepad *sender,
+                                             uint8_t strong, uint8_t weak)
 {
     IOLockLock(transferLock);
     const bool active = !stopping && !suspended && gamepad == sender;
-    if (active && kind == OutputKind::Rumble) {
-        strongMotor = first;
-        weakMotor = second;
+    if (active) {
+        strongMotor = strong;
+        weakMotor = weak;
         rumblePending = true;
-    } else if (active && kind == OutputKind::LED) {
-        ledMode = first;
-        ledPending = true;
+        // Each new effect sample refreshes the deadline. A missing stop must
+        // not leave the physical motors running after the client disappears.
+        if (strong || weak) clock_interval_to_deadline(rumbleWatchdogMS, kMillisecondScale, &rumbleDeadline);
+        else rumbleDeadline = 0;
     }
     IOLockUnlock(transferLock);
     return active ? kIOReturnSuccess : kIOReturnOffline;
@@ -380,8 +446,19 @@ bool Xbox360WirelessReceiver::start(IOService *provider)
         slotLocation |= location->unsigned32BitValue();
     }
 
+    usbDevice = interface->getDevice();
+    if (usbDevice) {
+        usbDevice->retain();
+        setProperty("X360USBDeviceID", usbDevice->getRegistryEntryID(), 64);
+        if (slotIndex == 0) {
+            const auto *config = interface->getConfigurationDescriptor();
+            IOLog("Xbox360Wireless: USB attach id=0x%llx config=%u\n",
+                  usbDevice->getRegistryEntryID(), config ? config->bConfigurationValue : 0);
+        }
+    }
     ledMode = 6 + slotIndex;
-    setProperty("X360DriverBuild", "1.2.5");
+    setProperty("X360DriverBuild", driverBuild);
+    setProperty("X360HIDProfile", hidProfile);
     setProperty("X360OutputEndpoint", outputEndpoint, 8);
     setProperty("X360Slot", slotIndex + 1, 8);
     if (const auto *pid = OSDynamicCast(OSNumber, interface->getProperty("idProduct"))) {
@@ -390,19 +467,15 @@ bool Xbox360WirelessReceiver::start(IOService *provider)
     if (const auto *option = OSDynamicCast(OSBoolean, getProperty("PowerOffOnSleep"))) {
         powerOffOnSleep = option->isTrue();
     }
-    if (const auto *option = OSDynamicCast(OSBoolean, getProperty("WakeUSBReset"))) {
-        wakeUSBReset = option->isTrue();
+    if (const auto *option = OSDynamicCast(OSBoolean, getProperty("BatteryPollingEnabled"))) {
+        batteryPollingEnabled = option->isTrue();
     }
-    setProperty("X360WakeUSBResetEnabled", wakeUSBReset);
+    setProperty("X360BatteryPollingEnabled", batteryPollingEnabled);
     PMinit();
     powerManagementStarted = true;
     provider->joinPMtree(this);
     if (registerPowerDriver(this, receiverPowerStates, 2) != kIOReturnSuccess) {
         IOLog("Xbox360Wireless: could not register power management\n");
-    } else {
-        // This object is its own policy maker. Without an explicit desire for state 1
-        // the power manager is not obliged to bring it back up after system sleep.
-        changePowerStateTo(1);
     }
     timer->setTimeoutMS(1);
     return true;
@@ -447,11 +520,32 @@ void Xbox360WirelessReceiver::stop(IOService *provider)
     IOService::stop(provider);
 }
 
+bool Xbox360WirelessReceiver::didTerminate(IOService *provider, IOOptionBits options, bool *defer)
+{
+    if (provider == interface && opened && loop) {
+        loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *receiver = static_cast<Xbox360WirelessReceiver *>(owner);
+            IOLockLock(receiver->transferLock);
+            receiver->stopping = true;
+            IOLockUnlock(receiver->transferLock);
+            receiver->timer->cancelTimeout();
+            return kIOReturnSuccess;
+        }, this);
+        // IOKit can schedule stop only after this client closes its provider.
+        opened = false;
+        provider->close(this);
+        IOLog("Xbox360Wireless: slot %u closed USB interface on termination\n",
+              static_cast<unsigned>(slotIndex + 1));
+    }
+    return IOService::didTerminate(provider, options, defer);
+}
+
 void Xbox360WirelessReceiver::free()
 {
     if (transferLock) {
         IOLockFree(transferLock);
     }
+    OSSafeReleaseNULL(usbDevice);
     IOService::free();
 }
 
@@ -510,21 +604,27 @@ void Xbox360WirelessReceiver::suspendTransfers()
         return;
     }
     suspended = true;
+    controllerPresentBeforeSleep = gamepad != nullptr;
+    const bool wasRumbling = rumbleDeadline != 0 || rumblePending || outputInFlight == OutputKind::Rumble;
     IOLockUnlock(transferLock);
 
+    if (usbDevice && slotIndex < 4) usbDevice->removeProperty(wakeStallKeys[slotIndex]);
+    stallVoteDeadline = 0;
     setProperty("X360PowerState", "suspended");
     setProperty("X360WakeStage", "suspended");
-    IOLog("Xbox360Wireless: slot %u suspend\n", static_cast<unsigned>(slotIndex + 1));
     timer->cancelTimeout();
     // Only control endpoints accept a client filter. These are dedicated interrupt pipes.
     const auto inputAborted = inputPipe ? inputPipe->abort(IOUSBHostPipe::kAbortSynchronous, kIOReturnAborted, nullptr) : kIOReturnSuccess;
     auto outputAborted = outputPipe ? outputPipe->abort(IOUSBHostPipe::kAbortSynchronous, kIOReturnAborted, nullptr) : kIOReturnSuccess;
-    if (outputPipe && outputAborted == kIOReturnSuccess && gamepad && powerOffOnSleep) {
+    if (outputPipe && outputAborted == kIOReturnSuccess && gamepad && (powerOffOnSleep || wasRumbling)) {
+        const auto sleepCommand = powerOffOnSleep ? OutputKind::PowerOff : OutputKind::Rumble;
         IOLockLock(transferLock);
-        outputInFlight = OutputKind::PowerOff;
+        outputInFlight = sleepCommand;
         outputCompleted = false;
         IOLockUnlock(transferLock);
-        sendOutputPacket(ReceiverProtocol::powerOff);
+        uint8_t sleepPacket[12];
+        ReceiverProtocol::makeOutput(sleepCommand, 0, 0, sleepPacket);
+        sendOutputPacket(sleepPacket);
 
         uint64_t deadline;
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
@@ -536,8 +636,8 @@ void Xbox360WirelessReceiver::suspendTransfers()
         if (status == kIOReturnTimeout) {
             outputAborted = outputPipe->abort(IOUSBHostPipe::kAbortSynchronous, kIOReturnAborted, nullptr);
         }
-        if (status != kIOReturnSuccess || sent != sizeof(ReceiverProtocol::powerOff)) {
-            IOLog("Xbox360Wireless: sleep power-off failed, status=0x%x bytes=%u\n",
+        if (status != kIOReturnSuccess || sent != sizeof(sleepPacket)) {
+            IOLog("Xbox360Wireless: sleep command failed, status=0x%x bytes=%u\n",
                   static_cast<unsigned>(status), static_cast<unsigned>(sent));
         }
     }
@@ -568,81 +668,27 @@ void Xbox360WirelessReceiver::resumeTransfers()
     if (resume) {
         setProperty("X360PowerState", "resumed");
         setProperty("X360ResumeCount", ++resumeCount, 32);
-        setProperty("X360WakeStage", "resumed, waiting to rebuild pipes");
-        IOLog("Xbox360Wireless: slot %u resume\n", static_cast<unsigned>(slotIndex + 1));
-        rebuildOnWake = true;
-        wakeResetRequested = false;
-        wakeRebuildAttempts = 0;
-        presenceRetriesLeft = wakePresenceRetries;
-        clock_interval_to_deadline(2000, kMillisecondScale, &nextPresenceRetry);
-        timer->setTimeoutMS(slotIndex == 0 ? 250 : 750);
+        firstInputSeen = false;
+        resetAttempted = false;
+        removeProperty("X360FirstInputBytes");
+        rebuildOnWake = !inputPipe || !outputPipe;
+        wakeInputNeedsArming = true;
+        wakeLEDPending = true;
+        nextWakeCommand = 0;
+        wakeLEDInFlight = false;
+        wakePipeAttempts = 0;
+        consecutiveInputErrors = 0;
+        wakeAwaitingController = true;
+        wakePresenceAttempts = 0;
+        nextWakePresence = 0;
+        setProperty("X360WakeStage", "waiting to rearm input");
+        removeProperty("X360WakeReadSubmit");
+        removeProperty("X360WakeLEDResult");
+        removeProperty("X360WakeCommand1Result");
+        removeProperty("X360WakeCommand2Result");
+        removeProperty("X360WakeCommand3Result");
+        timer->setTimeoutMS(250);
     }
-}
-
-void Xbox360WirelessReceiver::queueWakeReset()
-{
-    auto *device = interface->getDevice();
-    if (!device || device->getProperty("X360WakeUSBResetPending")) return;
-
-    auto *resetLoop = IOWorkLoop::workLoop();
-    auto *resetTimer = IOTimerEventSource::timerEventSource(
-        kIOTimerEventSourceOptionsPriorityWorkLoop, this, resetUSBDevice);
-    if (!resetLoop || !resetTimer || resetLoop->addEventSource(resetTimer) != kIOReturnSuccess) {
-        OSSafeReleaseNULL(resetTimer);
-        OSSafeReleaseNULL(resetLoop);
-        setProperty("X360WakeUSBReset", "could not schedule reset");
-        return;
-    }
-
-    // Slot zero owns the reset because all four interfaces share one USB device.
-    device->setProperty("X360WakeUSBResetPending", kOSBooleanTrue);
-    setProperty("X360WakeUSBReset", "queued");
-    wakeResetLoop = resetLoop;
-    wakeResetDevice = device;
-    device->retain();
-    retain();
-    const auto status = resetTimer->setTimeoutMS(1);
-    if (status != kIOReturnSuccess) {
-        wakeResetDevice = nullptr;
-        wakeResetLoop = nullptr;
-        setProperty("X360WakeUSBReset", static_cast<uint32_t>(status), 32);
-        device->removeProperty("X360WakeUSBResetPending");
-        resetLoop->removeEventSource(resetTimer);
-        resetLoop->release();
-        device->release();
-        release();
-    }
-    resetTimer->release();
-}
-
-void Xbox360WirelessReceiver::resetUSBDevice(OSObject *owner, IOTimerEventSource *)
-{
-    auto *receiver = static_cast<Xbox360WirelessReceiver *>(owner);
-    auto *device = receiver->wakeResetDevice;
-    auto *resetLoop = receiver->wakeResetLoop;
-    receiver->wakeResetDevice = nullptr;
-    receiver->wakeResetLoop = nullptr;
-
-    // reset() terminates the old USB device and its interfaces. Run it outside
-    // the power callback and work loop so stop() can tear down the old slots.
-    IOLog("Xbox360Wireless: resetting USB receiver after wake\n");
-    const auto status = device->isInactive() ? kIOReturnNoDevice : device->reset();
-    IOLog("Xbox360Wireless: wake USB reset result=0x%x\n", static_cast<unsigned>(status));
-    if (status != kIOReturnSuccess) {
-        receiver->setProperty("X360WakeUSBReset", static_cast<uint32_t>(status), 32);
-        device->removeProperty("X360WakeUSBResetPending");
-    } else if (!device->isInactive()) {
-        // reset() succeeded but the device object survived: nothing will tear the slots
-        // down, so release the other slots from their wait instead of stalling forever.
-        receiver->setProperty("X360WakeUSBReset", "ok, device kept");
-        device->removeProperty("X360WakeUSBResetPending");
-    } else {
-        receiver->setProperty("X360WakeUSBReset", "ok, device terminating");
-    }
-
-    device->release();
-    resetLoop->release();
-    receiver->release();
 }
 
 bool Xbox360WirelessReceiver::rebuildPipesAfterWake()
@@ -710,43 +756,27 @@ void Xbox360WirelessReceiver::tick(OSObject *owner, IOTimerEventSource *)
 void Xbox360WirelessReceiver::serviceTransfers()
 {
     if (rebuildOnWake) {
-        if (wakeUSBReset) {
-            if (slotIndex == 0 && !wakeResetRequested) {
-                wakeResetRequested = true;
-                queueWakeReset();
-            }
-            auto *device = interface->getDevice();
-            if (device && device->getProperty("X360WakeUSBResetPending")) {
-                timer->setTimeoutMS(250);
-                return;
-            }
+        if (interface->isInactive()) {
+            rebuildOnWake = false;
+            setProperty("X360WakeStage", "stopped: USB interface inactive");
+            return;
         }
-        if (!rebuildPipesAfterWake()) {
-            if (++wakeRebuildAttempts < wakeRebuildMaxAttempts) {
+        setProperty("X360WakePipeAttempts", ++wakePipeAttempts, 32);
+        if (rebuildPipesAfterWake()) {
+            setProperty("X360WakeStage", "pipes rebuilt");
+        } else {
+            if (wakePipeAttempts < 4) {
                 timer->setTimeoutMS(500);
                 return;
             }
-            // SET_INTERFACE keeps failing. Fall back to the pipes we already own
-            // instead of stalling forever: they were only aborted, not closed.
-            if (!inputPipe || !outputPipe) discoverPipes();
+            rebuildOnWake = false;
             if (!inputPipe || !outputPipe) {
-                setProperty("X360WakeStage", "no pipes after wake, retrying");
-                timer->setTimeoutMS(500);
+                setProperty("X360WakeStage", "stopped: USB pipes unavailable");
                 return;
             }
             inputPipe->clearStall(true);
             outputPipe->clearStall(true);
-            IOLockLock(transferLock);
-            inputReady = false;
-            outputCompleted = false;
-            outputInFlight = OutputKind::None;
-            outputDeadline = 0;
-            IOLockUnlock(transferLock);
-            setProperty("X360WakeStage", "rebuild failed, reusing pipes");
-            IOLog("Xbox360Wireless: slot %u wake rebuild failed, reusing pipes\n",
-                  static_cast<unsigned>(slotIndex + 1));
-        } else {
-            setProperty("X360WakeStage", "pipes rebuilt");
+            setProperty("X360WakeStage", "reusing existing pipes");
         }
         rebuildOnWake = false;
     }
@@ -768,48 +798,109 @@ void Xbox360WirelessReceiver::serviceTransfers()
     inputReady = false;
     IOLockUnlock(transferLock);
 
-    // After a packet, poll again right away so bursts (input + status) are not dropped.
-    unsigned delay = ready ? 1 : 4;
-    bool resubmit = true;
+    unsigned delay = 4;
     if (ready && status == kIOReturnSuccess && size <= ReceiverProtocol::packetCapacity) {
+        if (size && !firstInputSeen) {
+            firstInputSeen = true;
+            setProperty("X360FirstInputBytes", size, 32);
+            if (usbDevice && slotIndex < 4) {
+                usbDevice->removeProperty(wakeStallKeys[slotIndex]);
+                stallVoteDeadline = 0;
+                IOLog("Xbox360Wireless: USB first IN id=0x%llx slot=%u bytes=%u\n",
+                      usbDevice->getRegistryEntryID(), slotIndex + 1, size);
+            }
+        }
+        consecutiveInputErrors = 0;
         ReceiverProtocol::InputReport report{};
         const auto *bytes = static_cast<const uint8_t *>(inputBuffer->getBytesNoCopy());
         uint8_t rawBattery = 0;
         const auto source = ReceiverProtocol::decodeBatteryStatus(bytes, size, rawBattery);
-        if (source == ReceiverProtocol::BatterySource::Announcement && !gamepad) {
+        const auto kind = ReceiverProtocol::decode(bytes, size, report);
+        constexpr const char *candidateKeys[] = {
+            "X360BatteryCandidate1", "X360BatteryCandidate2",
+            "X360BatteryCandidate3", "X360BatteryCandidate4"
+        };
+        const bool candidate = size >= 5 && bytes[0] == 0 && bytes[1] == 1 &&
+                               bytes[2] == 0 && bytes[3] == 0x13;
+        const bool announcement = size >= 18 && bytes[0] == 0 && bytes[1] == 0x0f &&
+                                  bytes[2] == 0 && bytes[3] == 0xf0;
+        if (newBatteryCapture && (announcement || candidate ||
+            kind == ReceiverProtocol::PacketKind::Connected ||
+            kind == ReceiverProtocol::PacketKind::Input)) {
+            newBatteryCapture = false;
+            capturedBatteryAnnouncement = false;
+            batteryCandidateSamples = 0;
+            removeProperty("X360BatteryFirstAnnouncement");
+            for (const auto *key : candidateKeys) removeProperty(key);
+        }
+        if (announcement && !capturedBatteryAnnouncement) {
+            if (auto *sample = OSData::withBytes(bytes, size)) {
+                capturedBatteryAnnouncement = setProperty("X360BatteryFirstAnnouncement", sample);
+                sample->release();
+            }
+        }
+        if (candidate && batteryCandidateSamples < sizeof(candidateKeys) / sizeof(candidateKeys[0])) {
+            if (auto *sample = OSData::withBytes(bytes, size)) {
+                if (setProperty(candidateKeys[batteryCandidateSamples], sample)) ++batteryCandidateSamples;
+                sample->release();
+            }
+        }
+        if (source != ReceiverProtocol::BatterySource::None || (size >= 4 && bytes[3] == 0x13)) {
+            constexpr char hex[] = "0123456789ABCDEF";
+            char header[15]{};
+            unsigned offset = 0;
+            for (unsigned i = 0; i < size && i < 5; ++i) {
+                if (i != 0) header[offset++] = ' ';
+                header[offset++] = hex[bytes[i] >> 4];
+                header[offset++] = hex[bytes[i] & 0x0f];
+            }
+            char summary[96];
+            snprintf(summary, sizeof(summary), "length=%u header=%s byte17=0x%02x", size, header,
+                     size > 17 ? static_cast<unsigned>(bytes[17]) : 0u);
+            if (source == ReceiverProtocol::BatterySource::Announcement) {
+                setProperty("X360BatteryAnnouncements", ++batteryAnnouncements, 32);
+                setProperty("X360BatteryLastAnnouncement", summary);
+            } else if (source == ReceiverProtocol::BatterySource::Status ||
+                       source == ReceiverProtocol::BatterySource::CombinedStatus) {
+                setProperty("X360BatteryStatuses", ++batteryStatuses, 32);
+                setProperty("X360BatteryLastStatus", summary);
+            } else {
+                setProperty("X360BatteryRejected", ++batteryRejected, 32);
+                setProperty("X360BatteryLastRejected", summary);
+            }
+        }
+        if (!gamepad && (source == ReceiverProtocol::BatterySource::Announcement ||
+                        kind == ReceiverProtocol::PacketKind::Input)) {
             setControllerPresent(true);
         }
-        if (gamepad && source != ReceiverProtocol::BatterySource::None) {
-            // Counts every battery record, even unchanged ones: tells "controller never
-            // reports again" apart from "it reports the same value".
-            char hex[2 * 32 + 1];
-            hexString(bytes, size < 32 ? size : 32, hex, sizeof(hex));
-            gamepad->setProperty("X360BatteryPackets", ++batteryPackets, 32);
-            gamepad->setProperty("X360BatteryLastPacket", hex);
-        }
-        if (gamepad && source != ReceiverProtocol::BatterySource::None &&
+        const bool hasBatteryStatus = source == ReceiverProtocol::BatterySource::Status ||
+                                      source == ReceiverProtocol::BatterySource::CombinedStatus;
+        if (gamepad && hasBatteryStatus) gamepad->observeBattery(source, rawBattery);
+        if (gamepad && hasBatteryStatus &&
             (lastRawBattery != rawBattery || batterySource != source)) {
-            IOLog("Xbox360Wireless: slot %u battery raw=0x%02x source=%s\n",
-                  static_cast<unsigned>(slotIndex + 1), static_cast<unsigned>(rawBattery),
-                  source == ReceiverProtocol::BatterySource::Status ? "status" : "announcement");
             lastRawBattery = rawBattery;
             batterySource = source;
             gamepad->setProperty("X360BatteryRaw", rawBattery, 8);
             gamepad->setProperty("X360BatteryLevel", rawBattery >> 6, 8);
             gamepad->setProperty("X360BatterySource",
-                source == ReceiverProtocol::BatterySource::Status ? "status" : "announcement");
+                source == ReceiverProtocol::BatterySource::CombinedStatus ? "combined-status" : "status");
         }
-        switch (ReceiverProtocol::decode(bytes, size, report)) {
+        if (wakeAwaitingController &&
+            (kind == ReceiverProtocol::PacketKind::Connected ||
+             kind == ReceiverProtocol::PacketKind::Input ||
+             source == ReceiverProtocol::BatterySource::Announcement)) {
+            wakeAwaitingController = false;
+            setProperty("X360WakeStage", "controller seen");
+        }
+        switch (kind) {
             case ReceiverProtocol::PacketKind::Connected:
                 setControllerPresent(true);
                 break;
             case ReceiverProtocol::PacketKind::Disconnected:
+                newBatteryCapture = true;
                 setControllerPresent(false);
                 break;
             case ReceiverProtocol::PacketKind::Input:
-                if (!gamepad) {
-                    setControllerPresent(true);
-                }
                 if (gamepad) {
                     // The first state packet confirms the radio link is ready.
                     if (!hasInputSinceConnect) {
@@ -826,35 +917,55 @@ void Xbox360WirelessReceiver::serviceTransfers()
                 break;
         }
     } else if (ready) {
-        if (status == kUSBHostReturnPipeStalled) {
-            inputPipe->clearStall(true);
-        }
-        IOLockLock(transferLock);
-        presencePending = true;
-        IOLockUnlock(transferLock);
-        setControllerPresent(false);
+        if (!retryInputAfterError(status == kIOReturnSuccess ? kIOReturnOverrun : status)) return;
         delay = 100;
-        resubmit = false;
     }
 
-    if (!pending && resubmit && submitInput() != kIOReturnSuccess) {
-        delay = 100;
-    }
-    if (!gamepad && presenceRetriesLeft) {
-        // The receiver can ignore the single inquiry sent right after wake; ask again.
-        uint64_t nowAbs;
-        clock_get_uptime(&nowAbs);
-        if (nowAbs >= nextPresenceRetry) {
-            --presenceRetriesLeft;
-            clock_interval_to_deadline(2000, kMillisecondScale, &nextPresenceRetry);
-            IOLockLock(transferLock);
-            presencePending = true;
-            IOLockUnlock(transferLock);
+    if (!pending && delay == 4) {
+        const auto result = submitInput();
+        if (wakeInputNeedsArming) {
+            setProperty("X360WakeReadSubmit", static_cast<uint32_t>(result), 32);
+            if (result == kIOReturnSuccess) {
+                wakeInputNeedsArming = false;
+                clock_interval_to_deadline(2000, kMillisecondScale, &nextWakePresence);
+                if (wakeAwaitingController) setProperty("X360WakeStage", "input armed");
+            }
+        }
+        if (result != kIOReturnSuccess) {
+            if (!retryInputAfterError(result)) return;
+            delay = 100;
         }
     }
+    if (gamepad) gamepad->serviceBattery();
     serviceGuideHold();
-    serviceOutput();
+    if (!wakeInputNeedsArming && !rebuildOnWake) serviceOutput();
     timer->setTimeoutMS(delay);
+}
+
+bool Xbox360WirelessReceiver::retryInputAfterError(IOReturn status)
+{
+    constexpr unsigned maxConsecutiveErrors = 20;
+    ++consecutiveInputErrors;
+    if (consecutiveInputErrors == 1) {
+        setProperty("X360LastInputError", static_cast<uint32_t>(status), 32);
+        IOLog("Xbox360Wireless: slot %u USB input error 0x%x\n",
+              static_cast<unsigned>(slotIndex + 1), static_cast<unsigned>(status));
+    }
+    const bool gone = status == kIOReturnNoDevice || interface->isInactive();
+    if (gone || consecutiveInputErrors >= maxConsecutiveErrors) {
+        setProperty("X360LastInputError", static_cast<uint32_t>(status), 32);
+        setProperty("X360InputErrorCount", consecutiveInputErrors, 32);
+        setProperty("X360WakeStage", gone ? "stopped: USB device gone" : "stopped: USB input retry limit");
+        setControllerPresent(false);
+        return false;
+    }
+    if (wakeAwaitingController && wakePipeAttempts == 0) {
+        rebuildOnWake = true;
+        wakeInputNeedsArming = true;
+    } else if (status == kUSBHostReturnPipeStalled) {
+        inputPipe->clearStall(true);
+    }
+    return true;
 }
 
 IOReturn Xbox360WirelessReceiver::submitInput()
@@ -887,15 +998,75 @@ void Xbox360WirelessReceiver::inputComplete(void *owner, void *, IOReturn status
     receiver->release();
 }
 
+void Xbox360WirelessReceiver::resetAfterWake(void *owner, void *call)
+{
+    auto *receiver = static_cast<Xbox360WirelessReceiver *>(owner);
+    auto *device = receiver->usbDevice;
+    IOLockLock(receiver->transferLock);
+    const bool active = !receiver->stopping && !receiver->suspended;
+    IOLockUnlock(receiver->transferLock);
+    // reset() can terminate every interface. Never call it on a USB or slot work loop.
+    const auto id = device->getRegistryEntryID();
+    const auto status = active && !device->isInactive() ? device->reset() : kIOReturnOffline;
+    device->setProperty("X360WakeUSBResetResult", static_cast<uint32_t>(status), 32);
+    IOLog("Xbox360Wireless: USB wake reset id=0x%llx result=0x%08x\n", id, status);
+    device->removeProperty(resetPendingKey);
+    thread_call_free(static_cast<thread_call_t>(call));
+    receiver->release();
+}
+
+bool Xbox360WirelessReceiver::waitingForUSBRecovery()
+{
+    if (!stallVoteDeadline || !usbDevice) return false;
+    if (hasUSBFlag(usbDevice, resetPendingKey)) return true;
+    uint64_t now;
+    clock_get_uptime(&now);
+    if (now >= stallVoteDeadline) {
+        usbDevice->removeProperty(wakeStallKeys[slotIndex]);
+        stallVoteDeadline = 0;
+        return false;
+    }
+    // Only interface zero can initiate the device-wide reset. Other slots
+    // pause retries while we distinguish a shared failure from one slow pipe.
+    if (slotIndex != 0 || resetAttempted) return true;
+    for (const auto *key : wakeStallKeys) {
+        if (!hasUSBFlag(usbDevice, key)) return true;
+    }
+    resetAttempted = true;
+    auto call = thread_call_allocate(resetAfterWake, this);
+    if (!call) {
+        setProperty("X360WakeStage", "could not schedule USB reset");
+        return true;
+    }
+    if (!usbDevice->setProperty(resetPendingKey, true)) {
+        thread_call_free(call);
+        return true;
+    }
+    setProperty("X360WakeStage", "resetting USB receiver");
+    IOLog("Xbox360Wireless: USB wake reset requested id=0x%llx after four stalled slots\n",
+          usbDevice->getRegistryEntryID());
+    retain();
+    thread_call_enter1(call, call);
+    return true;
+}
+
 void Xbox360WirelessReceiver::serviceOutput()
 {
+    if (waitingForUSBRecovery()) return;
     uint8_t first = 0;
     uint8_t second = 0;
     IOLockLock(transferLock);
     uint64_t now;
     clock_get_uptime(&now);
+    if (rumbleDeadline && now >= rumbleDeadline) {
+        rumbleDeadline = 0;
+        strongMotor = weakMotor = 0;
+        rumblePending = gamepad != nullptr;
+    }
     if (outputInFlight != OutputKind::None && !outputCompleted &&
         outputDeadline && now >= outputDeadline) {
+        const bool stalledWakeLED = wakeLEDInFlight && !firstInputSeen && !inputReady &&
+                                    usbDevice && slotIndex < 4;
         // USB interrupt requests use timeout zero. Recover a stuck transfer
         // from the work loop without reusing its DMA buffer before completion.
         clock_interval_to_deadline(500, kMillisecondScale, &outputDeadline);
@@ -909,6 +1080,13 @@ void Xbox360WirelessReceiver::serviceOutput()
                  ++outputRecoveries, static_cast<unsigned>(aborted));
         setProperty("X360OutputRecovery", recovery);
         IOLockLock(transferLock);
+        if (stalledWakeLED && outputCompleted && outputStatus != kIOReturnSuccess &&
+            !(inputReady && inputStatus == kIOReturnSuccess && inputLength)) {
+            IOLockUnlock(transferLock);
+            usbDevice->setProperty(wakeStallKeys[slotIndex], true);
+            clock_interval_to_deadline(3000, kMillisecondScale, &stallVoteDeadline);
+            return;
+        }
     }
     if (outputCompleted) {
         const auto finished = outputInFlight;
@@ -916,20 +1094,27 @@ void Xbox360WirelessReceiver::serviceOutput()
         const auto length = outputLength;
         const bool failed = status != kIOReturnSuccess || length != sizeof(ReceiverProtocol::presenceInquiry);
         const auto index = static_cast<unsigned>(finished);
-        const bool logOutput = finished != OutputKind::None && finished != OutputKind::Presence &&
+        const bool finishedWakeCommand = finished >= OutputKind::WakeCommand1 &&
+                                         finished <= OutputKind::WakeCommand3;
+        const bool logOutput = !finishedWakeCommand && finished != OutputKind::None && finished != OutputKind::Presence &&
                                finished != OutputKind::BatteryStatus &&
-                               (!failed || !outputFailureLogged[index]);
+                               failed && !outputFailureLogged[index];
         outputFailureLogged[index] = failed;
+        const bool finishedWakeLED = wakeLEDInFlight && finished == OutputKind::LED;
+        wakeLEDInFlight = false;
         outputCompleted = false;
         outputInFlight = OutputKind::None;
         outputDeadline = 0;
-        if (failed && (finished == OutputKind::Presence || outputGeneration == connectionGeneration)) {
+        if (failed && !finishedWakeLED && !finishedWakeCommand && (finished == OutputKind::Presence || outputGeneration == connectionGeneration)) {
             outputRetryTicks = 25;
             switch (finished) {
-                case OutputKind::Presence: presencePending = true; break;
+                case OutputKind::Presence: presencePending = !wakeAwaitingController; break;
                 case OutputKind::PowerOff: powerOffPending = gamepad != nullptr; break;
                 case OutputKind::LED: ledPending = gamepad != nullptr; break;
                 case OutputKind::Rumble: rumblePending = gamepad != nullptr; break;
+                case OutputKind::WakeCommand1:
+                case OutputKind::WakeCommand2:
+                case OutputKind::WakeCommand3:
                 case OutputKind::BatteryStatus:
                 case OutputKind::None: break;
             }
@@ -938,12 +1123,19 @@ void Xbox360WirelessReceiver::serviceOutput()
         if (finished != OutputKind::None) {
             constexpr const char *keys[] = {
                 nullptr, "X360PresenceResult", "X360PowerOffResult", "X360RumbleResult", "X360LEDResult",
-                "X360BatteryQueryResult"
+                "X360BatteryQueryResult", "X360WakeCommand1Result",
+                "X360WakeCommand2Result", "X360WakeCommand3Result"
             };
             char summary[96];
             snprintf(summary, sizeof(summary), "completion=%u status=0x%08x bytes=%u",
                      ++outputCompletions[index], static_cast<unsigned>(status), static_cast<unsigned>(length));
             setProperty(keys[index], summary);
+        }
+        if (finishedWakeLED) {
+            char summary[64];
+            snprintf(summary, sizeof(summary), "status=0x%08x bytes=%u",
+                     static_cast<unsigned>(status), static_cast<unsigned>(length));
+            setProperty("X360WakeLEDResult", summary);
         }
         if (logOutput) {
             const char *name = finished == OutputKind::LED ? "LED" : finished == OutputKind::Rumble ? "rumble" : "power-off";
@@ -963,6 +1155,13 @@ void Xbox360WirelessReceiver::serviceOutput()
     if (powerOffPending) {
         powerOffPending = false;
         kind = OutputKind::PowerOff;
+    } else if (wakeLEDPending) {
+        wakeLEDPending = false;
+        wakeLEDInFlight = true;
+        kind = OutputKind::LED;
+        first = controllerPresentBeforeSleep ? 2 + slotIndex : 0;
+    } else if (nextWakeCommand < wakeCommandCount) {
+        kind = wakeCommands[nextWakeCommand++];
     } else if (ledPending) {
         ledPending = false;
         kind = OutputKind::LED;
@@ -972,10 +1171,18 @@ void Xbox360WirelessReceiver::serviceOutput()
         kind = OutputKind::Rumble;
         first = strongMotor;
         second = weakMotor;
-    } else if (presencePending) {
+    } else if (!wakeAwaitingController && presencePending) {
         presencePending = false;
         kind = OutputKind::Presence;
-    } else if (gamepad && now >= nextBatteryPoll) {
+    } else if (wakeAwaitingController && wakePresenceAttempts < 10 && now >= nextWakePresence) {
+        presencePending = false;
+        ++wakePresenceAttempts;
+        clock_interval_to_deadline(2000, kMillisecondScale, &nextWakePresence);
+        setProperty("X360WakePresenceAttempts", wakePresenceAttempts, 32);
+        setProperty("X360WakeStage", wakePresenceAttempts == 10 ?
+                    "last presence query sent" : "waiting for controller");
+        kind = OutputKind::Presence;
+    } else if (batteryPollingEnabled && gamepad && now >= nextBatteryPoll) {
         clock_interval_to_deadline(5000, kMillisecondScale, &nextBatteryPoll);
         kind = OutputKind::BatteryStatus;
     }
@@ -1041,8 +1248,6 @@ void Xbox360WirelessReceiver::setControllerPresent(bool present)
         }
         IOLockLock(transferLock);
         gamepad = child;
-        presenceRetriesLeft = 0;
-        batteryPackets = 0;
         lastRawBattery = -1;
         batterySource = ReceiverProtocol::BatterySource::None;
         nextBatteryPoll = 0;
@@ -1053,12 +1258,15 @@ void Xbox360WirelessReceiver::setControllerPresent(bool present)
         IOLockUnlock(transferLock);
         hasInputSinceConnect = false;
     } else if (!present && gamepad) {
+        newBatteryCapture = true;
         IOLockLock(transferLock);
         auto *child = gamepad;
         gamepad = nullptr;
         ++connectionGeneration;
         ledPending = false;
         rumblePending = false;
+        strongMotor = weakMotor = 0;
+        rumbleDeadline = 0;
         powerOffPending = false;
         IOLockUnlock(transferLock);
         trackGuide(false);

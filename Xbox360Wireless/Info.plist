@@ -13,11 +13,26 @@
     <key>CFBundlePackageType</key>
     <string>KEXT</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.5</string>
+    <string>1.3.15</string>
     <key>CFBundleVersion</key>
-    <string>1.2.5</string>
+    <string>1.3.15</string>
     <key>IOKitPersonalities</key>
     <dict>
+        <key>Xbox 360 Wireless USB Configuration Recovery</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>IOClass</key>
+            <string>Xbox360WirelessUSBConfigurator</string>
+            <key>IOProviderClass</key>
+            <string>IOUSBHostDevice</string>
+            <key>IOMatchCategory</key>
+            <string>Xbox360WirelessUSBConfigurationRecovery</string>
+            <key>idVendor</key>
+            <integer>1118</integer>
+            <key>idProduct</key>
+            <integer>1817</integer>
+        </dict>
         <key>Xbox 360 Wireless Receiver</key>
         <dict>
             <key>CFBundleIdentifier</key>
@@ -32,14 +47,14 @@
                 <key>X360-E1457C00-0</key>
                 <array>
                     <integer>-30500</integer>
-                    <integer>-11900</integer>
-                    <integer>-8800</integer>
+                    <integer>-13000</integer>
+                    <integer>-3700</integer>
                     <integer>12300</integer>
                 </array>
             </dict>
+            <key>BatteryPollingEnabled</key>
+            <true/>
             <key>PowerOffOnSleep</key>
-            <false/>
-            <key>WakeUSBReset</key>
             <true/>
             <key>idVendor</key>
             <integer>1118</integer>
@@ -60,9 +75,9 @@
             <string>Xbox360WirelessReceiver</string>
             <key>IOProviderClass</key>
             <string>IOUSBHostInterface</string>
+            <key>BatteryPollingEnabled</key>
+            <true/>
             <key>PowerOffOnSleep</key>
-            <false/>
-            <key>WakeUSBReset</key>
             <true/>
             <key>idVendor</key>
             <integer>1118</integer>
@@ -83,9 +98,9 @@
             <string>Xbox360WirelessReceiver</string>
             <key>IOProviderClass</key>
             <string>IOUSBHostInterface</string>
+            <key>BatteryPollingEnabled</key>
+            <true/>
             <key>PowerOffOnSleep</key>
-            <false/>
-            <key>WakeUSBReset</key>
             <true/>
             <key>idVendor</key>
             <integer>1118</integer>

@@ -11,9 +11,15 @@ constexpr uint8_t presenceInquiry[12] = {0x08, 0x00, 0x0f, 0xc0};
 
 constexpr uint8_t powerOff[12] = {0x00, 0x00, 0x08, 0xc0};
 
-enum class OutputKind : uint8_t { None, Presence, PowerOff, Rumble, LED, BatteryStatus };
+enum class OutputKind : uint8_t { None, Presence, PowerOff, Rumble, LED, BatteryStatus, WakeCommand1, WakeCommand2, WakeCommand3 };
 
-enum class BatterySource { None, Announcement, Status };
+enum class BatterySource { None, Announcement, Status, CombinedStatus };
+
+inline bool hasCombinedBatteryHeader(const uint8_t *packet, size_t length)
+{
+    return length >= 4 && packet[0] == 0x00 && packet[1] == 0x01 &&
+           packet[2] == 0x00 && packet[3] == 0x13;
+}
 
 inline BatterySource decodeBatteryStatus(const uint8_t *packet, size_t length, uint8_t &rawBattery)
 {
@@ -23,6 +29,10 @@ inline BatterySource decodeBatteryStatus(const uint8_t *packet, size_t length, u
     if (packet[1] == 0x00 && packet[3] == 0x13) {
         rawBattery = packet[4];
         return BatterySource::Status;
+    }
+    if (length == 29 && hasCombinedBatteryHeader(packet, length)) {
+        rawBattery = packet[4];
+        return BatterySource::CombinedStatus;
     }
     // The connection announcement embeds a controller status record at byte 16.
     if (length >= 18 && packet[1] == 0x0f && packet[3] == 0xf0 && packet[16] == 0x13) {
@@ -56,17 +66,18 @@ inline void makeOutput(OutputKind kind, uint8_t first, uint8_t second, uint8_t (
         case OutputKind::BatteryStatus:
             packet[3] = 0x40;
             break;
+        case OutputKind::WakeCommand1:
+        case OutputKind::WakeCommand2:
+        case OutputKind::WakeCommand3:
+            // Commands observed on each slot after Windows 11 resumes from S3.
+            packet[0] = 0x01;
+            packet[1] = 0x03;
+            packet[2] = kind == OutputKind::WakeCommand2 ? 0x08 : 0x09;
+            packet[3] = kind == OutputKind::WakeCommand1 ? 0x01 : 0x00;
+            break;
         case OutputKind::None:
             break;
     }
-}
-
-inline bool decodeWiredRumble(const uint8_t *bytes, size_t length, uint8_t &strong, uint8_t &weak)
-{
-    if (length != 8 || bytes[0] != 0x00 || bytes[1] != 0x08 || bytes[2] != 0x00) return false;
-    strong = bytes[3];
-    weak = bytes[4];
-    return true;
 }
 
 enum class PacketKind { Ignore, Connected, Disconnected, Input };
@@ -98,7 +109,8 @@ inline PacketKind decode(const uint8_t *packet, size_t length, InputReport &repo
     if (packet[0] & 0x08) {
         return (packet[1] & 0x80) ? PacketKind::Connected : PacketKind::Disconnected;
     }
-    if (length < 18 || packet[1] != 0x01 || packet[4] != 0x00) {
+    if (length < 18 || packet[1] != 0x01 || packet[4] != 0x00 ||
+        hasCombinedBatteryHeader(packet, length)) {
         return PacketKind::Ignore;
     }
 

@@ -1,106 +1,128 @@
 # Xbox 360 Wireless for macOS
 
-[English](#english) · [Português](#português) · [Implementation guide / Guia de implementação](GAMECONTROLLER.md)
+**1.3.15** · Intel `x86_64` · macOS 26 · [English](#english) · [Português](#português)
 
 ## English
 
-Xbox360Wireless is an experimental IOKit kernel extension for Xbox 360 wireless gamepads connected through a USB receiver on Intel macOS. One kext drives the receiver and publishes each connected gamepad as an HID device visible in **System Settings → Game Controllers**.
+Use an Xbox 360 wireless controller on an Intel Mac with the Xbox 360 USB receiver. A single IOKit kernel extension (kext) manages the receiver and exposes each connected controller to macOS as a HID gamepad. The diagnostic tool is optional.
+
+**Keep the USB receiver plugged in.** The driver presents an Xbox One S profile (`045E:02FD`) with the logical transport `Bluetooth` so apps can interpret its reports. Some apps display **Xbox One** or **Xbox One S Wireless**. Pair the controller with the receiver using their sync buttons. Bluetooth pairing on the Mac is unnecessary.
 
 ### Compatibility
 
-| Item | Status |
+Hardware tests used one Xbox 360 wireless controller and a Microsoft `045E:0719` receiver on an Intel Mac running macOS 26. The project targets macOS 26.0 and has no Apple silicon build.
+
+| Feature or app | Test result |
 | --- | --- |
-| Intel Mac, macOS 26.x | Tested with one controller. The Xcode project builds for `x86_64` and targets macOS 26.0. |
-| Microsoft USB receiver `045E:0719` | Tested on hardware. |
-| USB receiver IDs `045E:02A9` and `045E:0291` | Listed in the driver's matching rules. Hardware validation is pending. |
-| Four controllers on one receiver | The driver handles four slot interfaces. Simultaneous use is untested. |
-| Apple silicon, other macOS versions, third-party receivers | Compatibility is unverified. The project has no arm64 target. |
+| System Settings → Game Controllers | The controller appeared in Settings and **Identify** triggered rumble on 1.3.13. Game Controller reported 100% with fresh batteries on 1.3.14. |
+| Steam | Button and rumble tests passed with the Xbox One S profile. |
+| OpenEmu 2.4.1 | Gameplay and manual remapping worked with 1.3.15. |
+| Life Is Strange 2 | Gameplay worked through Steam. |
+| Life Is Strange, Feral 1.0.3 | **Unresolved on 1.3.15.** The game reverted to Manual after exit. The profile in the user cache did not resolve detection. The `045E:028E` profile worked on 1.3.10. |
+| Sleep and wake | Automatic reconnection worked on 1.3.10. Recovery is implemented in 1.3.15. A repeat test is pending. |
 
-The hardware tested here is an Xbox 360 wireless gamepad and USB receiver. The HID child advertises `045E:028E`, the wired Xbox 360 identity used for compatibility with the macOS mapping. Game Controller and Steam may show an Xbox One category. This label describes the profile chosen by the software.
+The driver handles both sticks, the D-pad, buttons, independent triggers, player LEDs and both rumble motors. Hold **Guide** for five seconds to turn off the controller.
 
-### Verified on hardware
+### Limits and testing needs
 
-- Recognition in System Settings and reuse of the same controller profile after turning the controller off and on.
-- Buttons, D-pad, and analog sticks in **Life is Strange** launched through Steam and in **OpenEmu**.
-- Player LED, shutdown by holding **Guide**, and vibration through **Identify** in System Settings.
-
-### Known issues and pending work
-
-- **Sleep and wake:** The receiver can stop communicating after wake. Replugging it may fail to restore its USB interfaces until the Mac restarts. The experimental USB reset was removed after producing a similar failure.
-- **Steam Input:** Steam can label the device Xbox One Wireless and trigger vibration, but its controller test screen still fails to register button input. The game launched from Steam accepted input in testing.
-- **Battery:** The diagnostic reads raw receiver reports. On the tested controller, the announcement returned the same value with fresh batteries and with cable power and no battery installed. The displayed level is provisional, dedicated status updates remain unverified, and native battery display in System Settings is pending.
-- **Hardware coverage:** Simultaneous use of four controllers and the additional receiver IDs still need testing.
+- **Battery.** The receiver reports four levels. The Game Controller profile displays them as 5%, 40%, 70% and 100%. These are approximate bands. Lower levels still need hardware tests.
+- **Calibration.** The `LeftXCalibration` entry in [Info.plist](Xbox360Wireless/Info.plist) is specific to one receiver and slot. It affects any controller paired to that slot. Other receivers use the original axis values. Check your own readings before changing the limits.
+- **Hardware.** Matching rules include `045E:0291` and `045E:02A9`. These receivers, third-party models and four controllers in use at once remain untested.
 
 ### Build and diagnose
 
-Use Xcode with the macOS kernel headers. From the repository root:
+Use Xcode with the macOS SDK and kernel headers. Run the [build commands](#build) from the project root. They produce an unsigned kext and the diagnostic tool. Loading the kext is a separate step that depends on your Mac’s signing and boot configuration. Load only one version of the receiver driver at a time.
 
-```sh
-xcodebuild -project Xbox360Wireless.xcodeproj -scheme Xbox360Wireless \
-  -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-xcrun swiftc DiagnosticoControle.swift -o build/DiagnosticoControle
-```
+With the driver loaded, plug in the receiver and connect the controller. Run `./build/DiagnosticoControle --check` and look for `X360DriverBuild = 1.3.15`, `045E:02FD` and `extendedGamepad = true`. The tool prints in Portuguese. See the [diagnostic options](#diagnosticocontrole) below.
 
-The kext is built at `build/Build/Products/Release/Xbox360Wireless.kext`. Its bundle identifier is `br.com.jonasw8.Xbox360WirelessReceiver`. The build command produces an unsigned bundle. Loading it requires a signing and boot configuration that allows third-party kexts on the test Mac. Use only one version of the receiver driver at a time because older builds can register the same IOKit class names.
-
-After loading the kext and connecting a gamepad:
-
-```sh
-build/DiagnosticoControle --battery
-ioreg -r -c Xbox360WirelessReceiver -w0
-```
-
-See the [implementation guide](GAMECONTROLLER.md) for HID input, native rumble, and troubleshooting.
+If OpenEmu ignores button assignments, run `--neutro` and leave the controller untouched for four seconds. Look for zero samples outside the reference range (28,672–36,863) on each axis. A stick that stays outside that range can block the next assignment. This check leaves calibration unchanged.
 
 ## Português
 
-A Xbox360Wireless é uma extensão de kernel IOKit experimental para controles Xbox 360 sem fio conectados por um receptor USB no macOS Intel. Uma única kext controla o receptor e publica cada controle conectado como um dispositivo HID visível em **Ajustes do Sistema → Controles de Jogo**.
+Use um controle Xbox 360 sem fio em um Mac Intel com o receptor USB do Xbox 360. Uma única extensão de kernel IOKit (kext) gerencia o receptor e apresenta cada controle conectado ao macOS como um gamepad HID. O utilitário de diagnóstico é opcional.
+
+**Mantenha o receptor USB conectado.** Para que os aplicativos interpretem os comandos, a kext usa o perfil do Xbox One S (`045E:02FD`) e informa `Bluetooth` como transporte lógico. Alguns aplicativos exibem **Xbox One** ou **Xbox One S Wireless**. Use os botões de sincronização do receptor e do controle para emparelhá-los. Não é preciso configurar o Bluetooth do Mac.
 
 ### Compatibilidade
 
-| Item | Situação |
+Os testes físicos usaram um controle Xbox 360 sem fio e um receptor Microsoft `045E:0719` em um Mac Intel com macOS 26. O projeto tem como alvo o macOS 26.0 e não inclui compilação para Apple silicon.
+
+| Recurso ou aplicativo | Resultado dos testes |
 | --- | --- |
-| Mac Intel, macOS 26.x | Testado com um controle. O projeto Xcode compila para `x86_64` com destino mínimo macOS 26.0. |
-| Receptor USB Microsoft `045E:0719` | Testado no hardware. |
-| Receptores USB `045E:02A9` e `045E:0291` | Incluídos nas regras de detecção. Validação no hardware pendente. |
-| Quatro controles em um receptor | A kext trata as interfaces dos quatro slots. O uso simultâneo ainda precisa ser testado. |
-| Apple silicon, outras versões do macOS e receptores de terceiros | Compatibilidade sem validação. O projeto não inclui alvo arm64. |
+| Ajustes do Sistema → Controles de Videogame | O controle apareceu nos Ajustes e **Identificar** acionou a vibração na 1.3.13. O Game Controller indicou 100% com pilhas novas na 1.3.14. |
+| Steam | Os testes de botões e vibração funcionaram com o perfil do Xbox One S. |
+| OpenEmu 2.4.1 | Os comandos nos jogos e o remapeamento manual funcionaram na 1.3.15. |
+| Life Is Strange 2 | O controle funcionou no jogo iniciado pela Steam. |
+| Life Is Strange, Feral 1.0.3 | **Pendente na 1.3.15.** Ao fechar, o jogo voltou ao modo Manual. O perfil no cache do usuário não resolveu a detecção. O perfil antigo `045E:028E` funcionou na 1.3.10. |
+| Repouso e retomada | A reconexão automática funcionou na 1.3.10. A 1.3.15 mantém a recuperação USB e ainda precisa de um novo teste de repouso. |
 
-O hardware testado é um controle Xbox 360 Wireless com receptor USB. O dispositivo HID filho anuncia `045E:028E`, identidade do Xbox 360 com fio usada para compatibilidade com o mapeamento do macOS. O Game Controller e a Steam podem apresentar a categoria Xbox One. O rótulo corresponde ao perfil escolhido pelo software.
+A kext oferece suporte aos dois analógicos, direcional digital, botões, gatilhos independentes, LEDs de identificação do jogador e dois motores de vibração. Para desligar o controle, segure **Guide** por cinco segundos.
 
-### Validado no hardware
+### Limitações e testes pendentes
 
-- Reconhecimento nos Ajustes do Sistema e reutilização do mesmo perfil ao desligar e religar o controle.
-- Botões, D-pad e analógicos no **Life is Strange** iniciado pela Steam e no **OpenEmu**.
-- LED do jogador, desligamento ao segurar **Guide** e vibração pelo botão **Identificar** dos Ajustes do Sistema.
-
-### Limitações e pendências
-
-- **Repouso e retomada:** O receptor pode deixar de responder ao acordar. Retirar e recolocar o receptor pode deixar as interfaces USB indisponíveis até reiniciar o Mac. O reset USB experimental foi removido após provocar uma falha semelhante.
-- **Steam Input:** A Steam pode exibir Xbox One Wireless e acionar a vibração, mas a tela de teste ainda não registra os botões. O jogo iniciado pela Steam recebeu os comandos no teste.
-- **Bateria:** O diagnóstico lê os relatórios brutos do receptor. No controle testado, o anúncio trouxe o mesmo valor com pilhas novas e com alimentação por cabo sem bateria instalada. O nível exibido é provisório. A atualização por status dedicado e a exibição nativa nos Ajustes estão pendentes.
-- **Cobertura de hardware:** Ainda falta testar quatro controles simultâneos e os outros IDs de receptor.
+- **Bateria.** O receptor informa quatro níveis. O perfil do Game Controller exibe as faixas aproximadas de 5%, 40%, 70% e 100%. Ainda falta validar os níveis mais baixos no controle físico.
+- **Calibração.** A entrada `LeftXCalibration` do [Info.plist](Xbox360Wireless/Info.plist) vale para um receptor e um slot específicos. Ela afeta qualquer controle emparelhado nesse slot. Outros receptores usam os valores originais do eixo. Confira as leituras do seu controle antes de ajustar os limites.
+- **Hardware.** Os IDs `045E:0291` e `045E:02A9` constam nas regras de detecção. Faltam testes com esses receptores, modelos de terceiros e quatro controles simultâneos.
 
 ### Compilação e diagnóstico
 
-Use o Xcode com os cabeçalhos do kernel do macOS. Na raiz do repositório:
+Use o Xcode com o SDK do macOS e os cabeçalhos do kernel. Execute os [comandos de compilação](#build) na raiz do projeto. Eles geram a kext sem assinatura e o diagnóstico. O carregamento da kext é uma etapa separada e depende da assinatura e da configuração de inicialização do Mac. Carregue apenas uma versão do driver do receptor por vez.
+
+Com a kext carregada, conecte o receptor e ligue o controle. Execute `./build/DiagnosticoControle --check` e procure `X360DriverBuild = 1.3.15`, `045E:02FD` e `extendedGamepad = true`. Veja as [opções de diagnóstico](#diagnosticocontrole) abaixo.
+
+Se o OpenEmu ignorar os botões durante o remapeamento, execute `--neutro` e deixe o controle solto por quatro segundos. O esperado é zero amostras fora da faixa de referência (28.672 a 36.863) em cada eixo. Um analógico que permanece fora dessa faixa pode bloquear a próxima atribuição. O teste preserva a calibração.
+
+## Build
 
 ```sh
 xcodebuild -project Xbox360Wireless.xcodeproj -scheme Xbox360Wireless \
-  -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-xcrun swiftc DiagnosticoControle.swift -o build/DiagnosticoControle
+  -configuration Release -derivedDataPath build \
+  ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO build
+xcrun swiftc -O DiagnosticoControle.swift -o build/DiagnosticoControle
 ```
 
-A kext é gerada em `build/Build/Products/Release/Xbox360Wireless.kext`, com o identificador `br.com.jonasw8.Xbox360WirelessReceiver`. O comando gera um bundle sem assinatura. Para carregá-lo, o Mac de teste precisa de assinatura e configuração de inicialização que permitam kexts de terceiros. Use apenas uma versão do driver do receptor por vez, pois os builds antigos podem registrar os mesmos nomes de classe IOKit.
+| Artifact / Artefato | Path / Caminho |
+| --- | --- |
+| Kext | `build/Build/Products/Release/Xbox360Wireless.kext` |
+| Bundle ID | `br.com.jonasw8.Xbox360WirelessReceiver` |
+| CLI | `build/DiagnosticoControle` |
 
-Depois de carregar a kext e conectar o controle:
+## DiagnosticoControle
 
 ```sh
-build/DiagnosticoControle --battery
-ioreg -r -c Xbox360WirelessReceiver -w0
+./build/DiagnosticoControle --check
+./build/DiagnosticoControle --neutro
 ```
 
-Consulte o [guia de implementação](GAMECONTROLLER.md) para entrada HID, vibração nativa e diagnóstico.
+| Option / Opção | English | Português |
+| --- | --- | --- |
+| `--check` | Inspect the receiver, HID profile and Game Controller state. | Consulta o receptor, o perfil HID e o estado do Game Controller. |
+| `--neutro` | Measure idle input for four seconds. | Mede o repouso dos comandos por quatro segundos. |
+| `--battery` | Show the last battery reading from the receiver. | Mostra a última leitura de bateria do receptor. |
+| `--hid-battery` | Wait up to 12 seconds for HID report 04. | Aguarda até 12 segundos pelo relatório HID 04. |
+| `--gamecontroller-battery` | Read the battery level exposed by macOS. | Consulta o nível de bateria informado pelo macOS. |
+| `--outputs` | Pulse each motor. Connect only one controller. | Aciona cada motor brevemente. Conecte apenas um controle. |
+| No option / Sem opção | Monitor input for 20 seconds. | Monitora os comandos por 20 segundos. |
+
+To report an issue, include your macOS version, receiver ID, driver version and steps to reproduce it. Remove serial numbers and device identifiers such as `PhysicalDeviceUniqueID` from logs before posting.
+
+Ao relatar um problema, informe a versão do macOS, o modelo do receptor, a versão da kext e como reproduzir a falha. Antes de publicar os registros, remova números de série e identificadores individuais como `PhysicalDeviceUniqueID`.
+
+## Tests / Testes
+
+Run after building. No receiver is required.
+
+Execute depois da compilação. Os testes dispensam o receptor.
+
+```sh
+clang++ -std=c++17 -Wall -Wextra -Werror -I Xbox360Wireless \
+  Tests/Validar.cpp -o build/validar
+./build/validar
+sh Tests/Neutro.sh
+/usr/bin/python3 Tests/Perfil.py
+```
+
+[Receiver protocol / Protocolo do receptor](Xbox360Wireless/ReceiverProtocol.h) · [HID reports / Relatórios HID](Xbox360Wireless/XboxWirelessReports.h) · [Test results / Resultados dos testes](Tests/Resultados.txt)
 
 ## Protocol references / Referências de protocolo
 

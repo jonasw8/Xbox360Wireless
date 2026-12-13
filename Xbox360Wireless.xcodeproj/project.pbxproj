@@ -15,6 +15,7 @@
 		A10000000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000000000000000000004 /* Xbox360Wireless.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = Xbox360Wireless.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000012 /* ReceiverProtocol.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ReceiverProtocol.h; sourceTree = "<group>"; };
+		A10000000000000000000013 /* XboxWirelessReports.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = XboxWirelessReports.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -41,6 +42,7 @@
 			children = (
 				A10000000000000000000002 /* Xbox360Wireless.cpp */,
 				A10000000000000000000012 /* ReceiverProtocol.h */,
+				A10000000000000000000013 /* XboxWirelessReports.h */,
 				A10000000000000000000003 /* Info.plist */,
 			);
 			path = Xbox360Wireless;
@@ -143,7 +145,7 @@
 				MODULE_NAME = br.com.jonasw8.Xbox360WirelessReceiver;
 				MODULE_START = Xbox360Wireless_start;
 				MODULE_STOP = Xbox360Wireless_stop;
-				MODULE_VERSION = 1.2.4;
+				MODULE_VERSION = 1.3.15;
 				PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.Xbox360WirelessReceiver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				WARNING_CFLAGS = "-Wno-inconsistent-missing-override";
@@ -167,7 +169,7 @@
 				MODULE_NAME = br.com.jonasw8.Xbox360WirelessReceiver;
 				MODULE_START = Xbox360Wireless_start;
 				MODULE_STOP = Xbox360Wireless_stop;
-				MODULE_VERSION = 1.2.4;
+				MODULE_VERSION = 1.3.15;
 				PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.Xbox360WirelessReceiver;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				WARNING_CFLAGS = "-Wno-inconsistent-missing-override";
